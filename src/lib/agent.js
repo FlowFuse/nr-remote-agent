@@ -1,3 +1,4 @@
+const crypto = require('node:crypto')
 const fs = require('node:fs/promises')
 const fsSync = require('node:fs')
 const os = require('node:os')
@@ -41,6 +42,8 @@ class Agent {
         }
         this.logHandler = new LogHandler(RED, this)
         this.version = require('../../package.json').version
+
+        this.deployInProgress = false
     }
 
     refreshState () {
@@ -140,6 +143,26 @@ class Agent {
             const deviceSettings = await getDeviceSettings()
             await this.saveSettings(deviceSettings)
             await this.saveSnapshot(deviceSnapshot)
+            const NR = this.loadNodeREDModule()
+            if (NR) {
+                this.deployInProgress = true
+                this.debug('Reloading Node-RED flows')
+                const flows = {
+                    flows: deviceSnapshot.flows
+                }
+                if (deviceSnapshot.credentials) {
+                    if (deviceSnapshot.credentials['$']) {
+                        const key = settings.get('credentials')?.credentialSecret
+                        if (key) {
+                            flows.credentials = decryptCredentials(crypto.createHash('sha256').update(key).digest(), deviceSnapshot.credentials)
+                        }
+                    }
+                }
+                await NR.runtime.flows.setFlows({ flows })
+                this.deployInProgress = false
+            } else {
+                this.error('Failed to load Node-RED module, unable to reload flows')
+            }
         }
     }
 
@@ -210,6 +233,11 @@ class Agent {
     }
 
     async sendAuditEvent (msg) {
+        if (this.deployInProgress && msg.event === 'flows.set') {
+            // Don't send an audit event for flows.set triggered by the agent itself - otherwise
+            // the platform will request a snapshot to be uploaded, which is unnecessary
+            return
+        }
         const token = settings.get('credentials')?.token
         if (token) {
             try {
@@ -269,6 +297,17 @@ class Agent {
             }
             this.mqttClient.sendCommandResponse(command, { success: false, error })
         }
+    }
+
+    loadNodeREDModule () {
+        // Attempt to find the path to the Node-RED module
+        // process.argv[1] is the path to the main script that started Node-RED, which is usually node_modules/node-red/red.js
+        const mainScriptPath = process.argv[1]
+        if (/node_modules[\\/]node-red[\\/]red\.js$/.test(mainScriptPath)) {
+            const nodeRedModulePath = path.dirname(mainScriptPath)
+            return require(nodeRedModulePath)
+        }
+        return null
     }
 
     restartNodeRED (options = {}) {
@@ -377,5 +416,21 @@ class Agent {
         this.RED.log.warn(`[flowfuse-remote-agent] ${message}`)
     }
 }
+
+const encryptionAlgorithm = 'aes-256-ctr';
+
+function decryptCredentials (key, credentials) {
+    let creds = credentials['$']
+    const initVector = Buffer.from(creds.substring(0, 32), 'hex')
+    creds = creds.substring(32)
+    const decipher = crypto.createDecipheriv(encryptionAlgorithm, key, initVector)
+    const decrypted = decipher.update(creds, 'base64', 'utf8') + decipher.final('utf8')
+    return JSON.parse(decrypted)
+}
+// function encryptCredentials (key, credentials) {
+//     const initVector = crypto.randomBytes(16)
+//     const cipher = crypto.createCipheriv(encryptionAlgorithm, key, initVector)
+//     return { $: initVector.toString('hex') + cipher.update(JSON.stringify(credentials), 'utf8', 'base64') + cipher.final('base64') }
+// }
 
 module.exports = { Agent }
