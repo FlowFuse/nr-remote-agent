@@ -1,8 +1,9 @@
 const fs = require('node:fs/promises')
+const fsSync = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
-const { ffPost } = require('./httpClient')
+const { ffPost, getDeviceSnapshot, getDeviceSettings } = require('./httpClient')
 const { LogHandler } = require('./log/LogHandler')
 const { MqttAgentClient } = require('./mqttClient')
 const settings = require('./settings')
@@ -20,6 +21,8 @@ const RESTART_AVAILABLE = process.execve !== undefined
 class Agent {
     constructor (RED) {
         this.RED = RED
+        this.settingsDir = path.join(this.RED.settings.userDir, '.flowfuse-remote-agent')
+
         // Work out our state.
         // 1. 'unconfigured' no configuration; the user hasn't connected us yet
         // 2. 'disconnected' - configured but not connected
@@ -40,14 +43,12 @@ class Agent {
         this.version = require('../../package.json').version
     }
 
-    async refreshState () {
+    refreshState () {
         // Refresh state from settings. This happens in two cases:
         // - after initial registration
         // - on load
         this.deviceId = settings.get('deviceId')
         this.teamId = settings.get('team')?.id
-        this.currentSnapshot = settings.get('snapshot')
-        this.currentSettings = settings.get('settings')
         this.currentProject = settings.get('project')
         this.currentApplication = settings.get('application')
         this.currentMode = settings.get('mode') || 'developer'
@@ -58,6 +59,15 @@ class Agent {
 
         // forgeUrl is prepended by the httpClient module, so we don't need to store it here
         this.auditUrl = `/logging/device/${this.deviceId}/audit`
+        this.currentSettings = this.loadSettings()
+        this.currentSnapshot = this.loadSnapshot()
+
+        const env = Object.assign({}, this.currentSnapshot?.env, this.currentSettings?.env)
+        // Apply env vars in the current snapshot
+        // env is an object of key-value pairs of env variables to set in the Node-RED process. We need to merge these into the current process.env
+        for (const [key, value] of Object.entries(env)) {
+            process.env[key] = value
+        }
     }
 
     async start () {
@@ -73,7 +83,7 @@ class Agent {
             project: this.currentProject || null,
             application: this.currentApplication?.id || null,
             snapshot: this.currentSnapshot?.id || null,
-            settings: this.currentSettings || null,
+            settings: this.currentSettings?.hash || null,
             state: this.currentState,
             mode: this.currentMode,
             targetState: this.targetState,
@@ -90,9 +100,10 @@ class Agent {
         return state
     }
 
-    handleUpdateCommand (command) {
+    async handleUpdateCommand (command) {
         this.debug('Handle Update Command')
         this.debug(JSON.stringify(command))
+        let updateRequired = false
         if (isDifferent(command.ownerType, this.currentOwnerType)) {
             this.debug(` - ownerType mismatch ${command.ownerType} !== ${this.currentOwnerType}`)
         }
@@ -104,6 +115,7 @@ class Agent {
         }
         if (isDifferent(command.snapshot, this.currentSnapshot?.id)) {
             this.debug(` - snapshot mismatch ${command.snapshot} !== ${this.currentSnapshot?.id}`)
+            updateRequired = true
         }
         if (isDifferent(command.mode, this.currentMode)) {
             this.debug(` - mode mismatch ${command.mode} !== ${this.currentMode}`)
@@ -115,15 +127,20 @@ class Agent {
             settings.set('licensed', command.licensed)
             this.licensed = command.licensed
         }
-        if (isDifferent(command.settings, this.currentSettings)) {
-            this.debug(` - settings mismatch ${command.settings} !== ${this.currentSettings}`)
-            settings.set('settings', command.settings)
-            this.currentSettings = command.settings
+        if (isDifferent(command.settings, this.currentSettings?.hash)) {
+            this.debug(` - settings mismatch ${command.settings} !== ${this.currentSettings?.hash}`)
+            updateRequired = true
         }
         // if (command.snapshot) {
         //     settings.set('snapshot', command.snapshot)
         //     this.currentSnapshot = command.snapshot
         // }
+        if (updateRequired) {
+            const deviceSnapshot = await getDeviceSnapshot()
+            const deviceSettings = await getDeviceSettings()
+            await this.saveSettings(deviceSettings)
+            await this.saveSnapshot(deviceSnapshot)
+        }
     }
 
     startLogStream () {
@@ -298,6 +315,50 @@ class Agent {
             credentials
         }
         return snapshot
+    }
+
+    async ensureFFSettingsDirectory () {
+        return fs.mkdir(this.settingsDir, { recursive: true })
+    }
+
+    // This must be a synchronous method because it is called during the constructor and must
+    // complete before Node-RED starts up.
+    loadSnapshot () {
+        const snapshotFile = path.join(this.settingsDir, 'snapshot.json')
+        try {
+            const data = fsSync.readFileSync(snapshotFile, 'utf-8')
+            return JSON.parse(data)
+        } catch (err) {
+            return null
+        }
+    }
+
+    async saveSnapshot (snapshot) {
+        await this.ensureFFSettingsDirectory()
+        const snapshotFile = path.join(this.settingsDir, 'snapshot.json')
+        this.debug(`Saving snapshot ${snapshot.id} to ${snapshotFile}`)
+        await fs.writeFile(snapshotFile, JSON.stringify(snapshot, null, 2), 'utf-8')
+        this.currentSnapshot = snapshot
+    }
+
+    // This must be a synchronous method because it is called during the constructor and must
+    // complete before Node-RED starts up.
+    loadSettings () {
+        const settingsFile = path.join(this.settingsDir, 'settings.json')
+        try {
+            const data = fsSync.readFileSync(settingsFile, 'utf-8')
+            return JSON.parse(data)
+        } catch (err) {
+            return null
+        }
+    }
+
+    async saveSettings (settings) {
+        await this.ensureFFSettingsDirectory()
+        const settingsFile = path.join(this.settingsDir, 'settings.json')
+        this.debug(`Saving settings to ${settingsFile}`)
+        await fs.writeFile(settingsFile, JSON.stringify(settings, null, 2), 'utf-8')
+        this.currentSettings = settings
     }
 
     log (message) {
