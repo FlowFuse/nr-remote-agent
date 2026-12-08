@@ -417,7 +417,7 @@ class Agent {
     }
 }
 
-const encryptionAlgorithm = 'aes-256-ctr';
+const encryptionAlgorithm = 'aes-256-ctr'
 
 function decryptCredentials (key, credentials) {
     let creds = credentials['$']
