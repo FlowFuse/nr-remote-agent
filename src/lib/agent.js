@@ -90,7 +90,7 @@ class Agent {
                 const brokerURL = settings.get('credentials')?.broker?.url
 
                 // @flowfuse/nr-project-nodes
-                const projectCommsEnabled = this.currentSettings.features?.projectComms || false
+                const projectCommsEnabled = this.currentSettings?.features?.projectComms || false
                 settingsObject.projectLink = {
                     featureEnabled: projectCommsEnabled,
                     token,
@@ -99,11 +99,11 @@ class Agent {
                         username: brokerURL ? settings.get('credentials')?.broker.username : '',
                         password: brokerURL ? settings.get('credentials')?.broker.password : ''
                     },
-                    teamBrokerEnabled: projectCommsEnabled && this.currentSettings.features?.teamBroker
+                    teamBrokerEnabled: projectCommsEnabled && this.currentSettings?.features?.teamBroker
                 }
 
                 // @flowfuse/nr-mqtt-nodes
-                const teamBrokerEnabled = this.currentSettings.features?.teamBroker || false
+                const teamBrokerEnabled = this.currentSettings?.features?.teamBroker || false
                 settingsObject.mqttNodes = {
                     featureEnabled: teamBrokerEnabled,
                     token,
@@ -116,7 +116,7 @@ class Agent {
                 }
 
                 // @flowfuse/nr-tables-nodes
-                if (this.currentSettings.features?.tables) {
+                if (this.currentSettings?.features?.tables) {
                     settingsObject.tables = {
                         featureEnabled: true,
                         token: settings.get('credentials')?.token
@@ -124,7 +124,7 @@ class Agent {
                 }
 
                 // @flowfuse/nr-assistant
-                const assistantEnabled = this.currentSettings.assistant?.enabled || false
+                const assistantEnabled = this.currentSettings?.assistant?.enabled || false
                 settingsObject.assistant = {
                     enabled: assistantEnabled,
                     url: `${settingsObject.forgeURL}/api/v1/assistant/`, // URL for the assistant service
