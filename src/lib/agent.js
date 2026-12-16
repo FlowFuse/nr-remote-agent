@@ -525,8 +525,17 @@ class Agent {
 
     loadNodeREDModule () {
         // Attempt to find the path to the Node-RED module
-        // process.argv[1] is the path to the main script that started Node-RED, which is usually node_modules/node-red/red.js
-        const mainScriptPath = process.argv[1]
+        // process.argv[1] is the path to the main script that started Node-RED, which is usually node_modules/node-red/red.js.
+        // When started through a bin shim (global install, pm2, systemd) it is a symlink, so resolve it first.
+        let mainScriptPath = process.argv[1]
+        if (!mainScriptPath) {
+            return null
+        }
+        try {
+            mainScriptPath = fsSync.realpathSync(mainScriptPath)
+        } catch (err) {
+            // fall back to the unresolved path
+        }
         if (/node_modules[\\/]node-red[\\/]red\.js$/.test(mainScriptPath)) {
             const nodeRedModulePath = path.dirname(mainScriptPath)
             return require(nodeRedModulePath)
