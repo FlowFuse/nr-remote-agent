@@ -18,6 +18,8 @@ function isDifferent (a, b) {
     return (a ?? null) !== (b ?? null)
 }
 
+const NPM_INSTALL_TIMEOUT = 10 * 60 * 1000
+
 /**
  * Restarting uses process.execve. It is only available from Node.js 22.15 / 23.11, and on
  * Windows (and IBM i) the function exists but throws when called, so a platform check is needed.
@@ -217,18 +219,49 @@ class Agent {
             const deviceSnapshot = await getDeviceSnapshot()
             const deviceSettings = await getDeviceSettings()
             await this.saveSettings(deviceSettings)
-            await this.saveSnapshot(deviceSnapshot)
+            await this.applySnapshot(deviceSnapshot)
+        }
+    }
 
-            const NR = this.loadNodeREDModule()
-            if (NR) {
-                this.deployInProgress = true
+    async applySnapshot (deviceSnapshot) {
+        // A device with no target snapshot is sent a starter snapshot (id '0') or an empty object.
+        // There are no flows to apply, so the existing flows are left alone.
+        const isStarter = !deviceSnapshot?.id || deviceSnapshot.id === '0'
+        const attemptKey = isStarter ? 'starter' : deviceSnapshot.id
+        if (this.failedAttemptKey === attemptKey) {
+            // Already failed with this snapshot. The platform repeats the update command until the
+            // device reports the snapshot, so don't retry (and stop the flows again) every time.
+            this.debug(`Not retrying snapshot ${attemptKey}, it failed earlier`)
+            return
+        }
+        const NR = this.loadNodeREDModule()
+        if (!NR) {
+            this.failedAttemptKey = attemptKey
+            this.error('Failed to load Node-RED module, unable to apply update')
+            return
+        }
+        if (!isStarter && !Array.isArray(deviceSnapshot.flows)) {
+            this.failedAttemptKey = attemptKey
+            this.error(`Snapshot ${deviceSnapshot.id} has no flows, not applying it`)
+            return
+        }
+
+        let flowsStopped = false
+        this.deployInProgress = true
+        try {
+            if (isStarter) {
+                this.log('No snapshot is deployed to this device, keeping the existing flows')
+            } else {
                 this.log(`Applying snapshot "${deviceSnapshot.name}" (${deviceSnapshot.id})`)
+            }
 
-                const restartNeeded = await this.updateModules()
+            const modulesChanged = await this.updateModules(deviceSnapshot)
 
+            if (!isStarter) {
                 // Use internal API to stop flows. This API is not documented
                 // and will change in NR 6 - but for now, it's our best option.
                 await NR.runtime._.flows.stopFlows()
+                flowsStopped = true
                 const flows = {
                     flows: deviceSnapshot.flows
                 }
@@ -241,21 +274,38 @@ class Agent {
                     }
                 }
                 await NR.runtime.flows.setFlows({ flows })
-                if (restartNeeded) {
-                    this.log('Restarting Node-RED to apply module updates')
-                    // Modules were updated - trigger a restart of the process
-                    this.restartNodeRED()
-                } else {
-                    await NR.runtime._.flows.startFlows()
-                    this.deployInProgress = false
-                }
-            } else {
-                this.error('Failed to load Node-RED module, unable to reload flows')
+                // Only record the snapshot as applied once it has been
+                await this.saveSnapshot(deviceSnapshot)
             }
+            this.failedAttemptKey = null
+
+            if (modulesChanged) {
+                // Node-RED only loads nodes at startup, so installed or updated modules need a restart
+                if (isRestartSupported()) {
+                    this.log('Restarting Node-RED to apply module updates')
+                    await this.restartNodeRED()
+                } else {
+                    this.warn('Node-RED modules were updated. Restart Node-RED to load them (restart is not supported on this platform)')
+                }
+            }
+            if (flowsStopped) {
+                flowsStopped = false
+                await NR.runtime._.flows.startFlows()
+            }
+        } catch (err) {
+            this.failedAttemptKey = attemptKey
+            this.error(`Failed to apply ${isStarter ? 'update' : `snapshot ${deviceSnapshot.id}`}: ${err.toString()}`)
+            this.debug(err)
+            if (flowsStopped) {
+                // Don't leave the user's flows stopped
+                await NR.runtime._.flows.startFlows().catch(e => this.error(`Failed to restart flows: ${e.toString()}`))
+            }
+        } finally {
+            this.deployInProgress = false
         }
     }
 
-    async updateModules () {
+    async updateModules (snapshot) {
         /*
         * So then, we need to update the modules in the Node-RED environment.
         * This is a bit tricky because we need to run `npm install` in the userDir, and we need to make sure that we don't break anything.
@@ -274,7 +324,8 @@ class Agent {
         *  - Run npm install
         *     - TODO: do we prep for the chaos of npm 12 and allow-scripts? Or just assume npm 11 for now?
         *        - Version check. If npm 12 use the dangerously-allow-scripts (check spelling) option for now
-        *  - Flag we need to restart Node-RED.
+        *  - Report whether any module's installed version changed, as Node-RED needs a restart to load it.
+        *  - If npm fails, put the original package.json back and throw.
         */
         const userDir = this.RED.settings.userDir
         const packageFile = path.join(userDir, 'package.json')
@@ -283,7 +334,7 @@ class Agent {
         // Snapshot modules take precedence over the FlowFuse defaults
         const requiredModules = {
             ...this.getFlowFuseModules(),
-            ...this.currentSnapshot?.settings?.palette?.modules
+            ...snapshot?.settings?.palette?.modules
         }
 
         // 2. Read the existing package.json and merge the dependencies
@@ -292,8 +343,7 @@ class Agent {
             packageJson = JSON.parse(await fs.readFile(packageFile, 'utf-8'))
         } catch (err) {
             if (err.code !== 'ENOENT') {
-                this.error(`Failed to read ${packageFile}: ${err.toString()}`)
-                return false
+                throw new Error(`Failed to read ${packageFile}: ${err.toString()}`)
             }
             packageJson = {
                 name: 'node-red-project',
@@ -317,14 +367,16 @@ class Agent {
         }
 
         // Backup the existing package.json before modifying it
+        let hadPackageFile = true
         try {
             await fs.copyFile(packageFile, `${packageFile}.bak`)
         } catch (err) {
             if (err.code !== 'ENOENT') {
-                this.error(`Failed to backup ${packageFile}: ${err.toString()}`)
-                return false
+                throw new Error(`Failed to backup ${packageFile}: ${err.toString()}`)
             }
+            hadPackageFile = false
         }
+        const versionsBefore = await this.getInstalledVersions(userDir, Object.keys(requiredModules))
         packageJson.dependencies = mergedDependencies
         await fs.writeFile(packageFile, JSON.stringify(packageJson, null, 4), 'utf-8')
 
@@ -332,12 +384,32 @@ class Agent {
         try {
             await this.runNpmInstall(userDir)
         } catch (err) {
-            this.error(`Failed to install Node-RED modules: ${err.toString()}`)
-            return false
+            // Put package.json back, otherwise it would list modules that are not installed
+            // and the next update would see them as up to date.
+            if (hadPackageFile) {
+                await fs.copyFile(`${packageFile}.bak`, packageFile).catch(() => {})
+            } else {
+                await fs.rm(packageFile, { force: true }).catch(() => {})
+            }
+            throw new Error(`Failed to install Node-RED modules: ${err.toString()}`)
         }
 
-        // 4. Flag that Node-RED needs restarting to pick up the new modules
-        return true
+        // 4. Node-RED needs a restart to load modules whose installed version changed
+        const versionsAfter = await this.getInstalledVersions(userDir, Object.keys(requiredModules))
+        return Object.keys(versionsAfter).some(name => versionsAfter[name] !== versionsBefore[name])
+    }
+
+    async getInstalledVersions (userDir, names) {
+        const versions = {}
+        for (const name of names) {
+            try {
+                const modulePackage = JSON.parse(await fs.readFile(path.join(userDir, 'node_modules', ...name.split('/'), 'package.json'), 'utf-8'))
+                versions[name] = modulePackage.version
+            } catch (err) {
+                versions[name] = null
+            }
+        }
+        return versions
     }
 
     /**
@@ -359,7 +431,7 @@ class Agent {
      * @param {string} cwd directory to run in
      */
     async runNpmInstall (cwd) {
-        const npmVersion = await this.runNpm(['--version'], cwd)
+        const npmVersion = await this.runNpm(['--version'], cwd, 30 * 1000)
         const npmMajor = parseInt(npmVersion.trim().split('.')[0], 10)
         const args = ['install', '--no-audit', '--no-update-notifier', '--no-fund', '--omit=dev']
         if (npmMajor >= 12) {
@@ -367,30 +439,31 @@ class Agent {
             args.push('--dangerously-allow-all-scripts')
         }
         this.log(`Running npm install (npm v${npmVersion.trim()})`)
-        await this.runNpm(args, cwd)
+        await this.runNpm(args, cwd, NPM_INSTALL_TIMEOUT)
         this.log('npm install complete')
     }
 
-    runNpm (args, cwd) {
+    runNpm (args, cwd, timeout) {
         return new Promise((resolve, reject) => {
             const isWindows = process.platform === 'win32'
             const child = childProcess.spawn(isWindows ? 'npm.cmd' : 'npm', args, {
                 cwd,
                 shell: isWindows,
-                windowsHide: true
+                windowsHide: true,
+                timeout
             })
             let stdout = ''
             let stderr = ''
             child.stdout.on('data', data => { stdout += data })
             child.stderr.on('data', data => { stderr += data })
             child.on('error', reject)
-            child.on('close', code => {
+            child.on('close', (code, signal) => {
                 if (code === 0) {
                     resolve(stdout)
                 } else {
                     this.debug(stdout)
                     this.debug(stderr)
-                    reject(new Error(`npm ${args[0]} exited with code ${code}: ${stderr.trim()}`))
+                    reject(new Error(`npm ${args[0]} ${signal ? `was stopped (${signal}, timeout ${timeout}ms)` : `exited with code ${code}`}: ${stderr.trim()}`))
                 }
             })
         })
