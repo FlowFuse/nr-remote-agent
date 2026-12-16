@@ -20,6 +20,7 @@ class MqttAgentClient {
         this.logTopic = `ff/v1/${this.agent.teamId}/d/${this.agent.deviceId}/logs`
         this.resourcesTopic = `ff/v1/${this.agent.teamId}/d/${this.agent.deviceId}/resources`
         this.responseTopic = `ff/v1/${this.agent.teamId}/d/${this.agent.deviceId}/response`
+        this.commandQueue = Promise.resolve()
         this.resetConnectionErrorState()
     }
 
@@ -112,13 +113,41 @@ class MqttAgentClient {
             }
         })
 
-        this.client.on('message', async (topic, message, packet) => {
+        this.client.on('message', (topic, message, packet) => {
             this.agent.debug(`MQTT message received on topic ${topic}: ${message.toString()}`)
 
             const topicParts = topic.split('/')
             if (topicParts[5] === 'command') {
-                // Handle command message
-                const command = JSON.parse(message.toString())
+                let command
+                try {
+                    command = JSON.parse(message.toString())
+                } catch (err) {
+                    this.agent.warn(`Ignoring invalid command message: ${err.toString()}`)
+                    return
+                }
+                this.handleCommand(command)
+            }
+        })
+
+        this.client.subscribe([this.commandTopic])
+
+        const period = 60
+        const jitter = 10
+        this.agent.log(`Starting MQTT heartbeat thread. Interval: ${period}s (±${jitter / 2}s)`)
+        // initial heartbeat to be operated at 255ms (±250ms)
+        this.heartbeat.start({ interval: period * 1000, jitter: jitter * 1000, firstInterval: 10, firstJitter: 500 }, () => {
+            this.sendStatus()
+        })
+    }
+
+    /**
+     * Commands that change the Node-RED install (update, restart) are run one at a time, in the
+     * order received. Nothing thrown by a command may escape: an unhandled rejection here would
+     * be fatal to the Node-RED process.
+     */
+    handleCommand (command) {
+        const run = async () => {
+            try {
                 if (command.command === 'update') {
                     this.agent.debug('Received update command')
                     await this.agent.handleUpdateCommand(command)
@@ -136,18 +165,16 @@ class MqttAgentClient {
                 } else if (command.command === 'action') {
                     await this.agent.handleActionRequest(command)
                 }
+            } catch (err) {
+                this.agent.error(`Failed to handle ${command?.command} command: ${err.toString()}`)
+                this.agent.debug(err)
             }
-        })
-
-        this.client.subscribe([this.commandTopic])
-
-        const period = 60
-        const jitter = 10
-        this.agent.log(`Starting MQTT heartbeat thread. Interval: ${period}s (±${jitter / 2}s)`)
-        // initial heartbeat to be operated at 255ms (±250ms)
-        this.heartbeat.start({ interval: period * 1000, jitter: jitter * 1000, firstInterval: 10, firstJitter: 500 }, () => {
-            this.sendStatus()
-        })
+        }
+        if (command.command === 'update' || command.command === 'action') {
+            this.commandQueue = this.commandQueue.then(run)
+        } else {
+            run()
+        }
     }
 
     disconnect () {
