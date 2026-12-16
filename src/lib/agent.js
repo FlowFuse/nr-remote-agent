@@ -18,7 +18,13 @@ function isDifferent (a, b) {
     return (a ?? null) !== (b ?? null)
 }
 
-const RESTART_AVAILABLE = process.execve !== undefined
+/**
+ * Restarting uses process.execve. It is only available from Node.js 22.15 / 23.11, and on
+ * Windows (and IBM i) the function exists but throws when called, so a platform check is needed.
+ */
+function isRestartSupported () {
+    return typeof process.execve === 'function' && process.platform !== 'win32' && process.platform !== 'os400'
+}
 
 class Agent {
     constructor (RED) {
@@ -496,7 +502,7 @@ class Agent {
                         // TODO: stringify and base64 encode
                         const responseJSON = JSON.stringify(response)
                         const base64Response = Buffer.from(responseJSON).toString('base64')
-                        this.restartNodeRED({ env: { FF_REMOTE_AGENT_CMD_RESPONSE: base64Response } })
+                        await this.restartNodeRED({ env: { FF_REMOTE_AGENT_CMD_RESPONSE: base64Response } })
                     }
                     result = true
                     break
@@ -543,15 +549,27 @@ class Agent {
         return null
     }
 
-    restartNodeRED (options = {}) {
-        if (!RESTART_AVAILABLE) {
+    async restartNodeRED (options = {}) {
+        if (!isRestartSupported()) {
             const msg = `Unable to restart Node-RED in this environment: Node.js ${process.version} ${os.platform()} ${os.arch()}`
             throw new Error(msg)
         }
+        // execve replaces the process without running Node-RED's shutdown, so stop the flows first
+        // to let nodes close their connections.
+        const NR = this.loadNodeREDModule()
+        let flowsStopped = false
         try {
+            if (NR) {
+                await NR.runtime._.flows.stopFlows()
+                flowsStopped = true
+            }
             const args = [process.execPath, ...process.execArgv, ...process.argv.slice(1)]
             process.execve(process.execPath, args, { ...process.env, ...options.env })
         } catch (err) {
+            if (flowsStopped) {
+                // Still running, so don't leave the flows stopped
+                await NR.runtime._.flows.startFlows().catch(() => {})
+            }
             const msg = `Failed to restart Node-RED: Node.js ${process.version} ${os.platform()} ${os.arch()} : ${err.toString()}`
             throw new Error(msg)
         }
