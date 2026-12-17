@@ -47,21 +47,27 @@ function getDeviceAPIUrl () {
     return `/api/v1/devices/${settings.get('deviceId')}`
 }
 
-async function getDeviceSnapshot () {
-    const url = joinURL(getDeviceAPIUrl(), 'live/snapshot')
-    const response = await ffGet(url, {
+const REQUEST_TIMEOUT = 30000
+
+async function getJSON (path) {
+    const response = await ffGet(joinURL(getDeviceAPIUrl(), path), {
         headers: { Authorization: `Bearer ${settings.get('credentials')?.token}` },
-        timeout: { request: 30000 }
+        headersTimeout: REQUEST_TIMEOUT,
+        bodyTimeout: REQUEST_TIMEOUT
     })
+    if (response.statusCode >= 400) {
+        // undici does not throw on error status codes. Drain the body so the connection is released.
+        await response.body.dump()
+        throw new Error(`Request for ${path} failed with status ${response.statusCode}`)
+    }
     return response.body.json()
 }
+
+async function getDeviceSnapshot () {
+    return getJSON('live/snapshot')
+}
 async function getDeviceSettings () {
-    const url = joinURL(getDeviceAPIUrl(), 'live/settings')
-    const response = await ffGet(url, {
-        headers: { Authorization: `Bearer ${settings.get('credentials')?.token}` },
-        timeout: { request: 30000 }
-    })
-    return response.body.json()
+    return getJSON('live/settings')
 }
 
 // async getSnapshot () {
