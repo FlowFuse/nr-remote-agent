@@ -1,3 +1,4 @@
+const childProcess = require('node:child_process')
 const crypto = require('node:crypto')
 const fs = require('node:fs/promises')
 const fsSync = require('node:fs')
@@ -49,7 +50,7 @@ class Agent {
     refreshState () {
         // Refresh state from settings. This happens in two cases:
         // - after initial registration
-        // - on load
+        // - on load - so must be synchronous so it completes before Node-RED starts up
         this.deviceId = settings.get('deviceId')
         this.teamId = settings.get('team')?.id
         this.currentProject = settings.get('project')
@@ -70,6 +71,74 @@ class Agent {
         // env is an object of key-value pairs of env variables to set in the Node-RED process. We need to merge these into the current process.env
         for (const [key, value] of Object.entries(env)) {
             process.env[key] = value
+        }
+
+        const NR = this.loadNodeREDModule()
+        if (NR) {
+            // TODO: this uses internal API access to inject settings.
+            // This is not documented and will change in NR 6, but for now it's the only
+            // way to do it.
+            const settingsObject = {
+                forgeURL: settings.get('forgeURL'),
+                projectID: this.currentProject?.id || undefined,
+                applicationID: this.currentApplication?.id || undefined,
+                teamID: this.teamId,
+                deviceId: this.deviceId
+            }
+            if (this.licensed) {
+                const token = settings.get('credentials')?.token
+                const brokerURL = settings.get('credentials')?.broker?.url
+
+                // @flowfuse/nr-project-nodes
+                const projectCommsEnabled = this.currentSettings.features?.projectComms || false
+                settingsObject.projectLink = {
+                    featureEnabled: projectCommsEnabled,
+                    token,
+                    broker: {
+                        url: brokerURL || '',
+                        username: brokerURL ? settings.get('credentials')?.broker.username : '',
+                        password: brokerURL ? settings.get('credentials')?.broker.password : ''
+                    },
+                    teamBrokerEnabled: projectCommsEnabled && this.currentSettings.features?.teamBroker
+                }
+
+                // @flowfuse/nr-mqtt-nodes
+                const teamBrokerEnabled = this.currentSettings.features?.teamBroker || false
+                settingsObject.mqttNodes = {
+                    featureEnabled: teamBrokerEnabled,
+                    token,
+                    linked: !!this.currentSettings?.mqttNodes?.linked,
+                    broker: {
+                        url: teamBrokerEnabled ? brokerURL || '' : '',
+                        username: teamBrokerEnabled ? (this.currentSettings?.mqttNodes?.username || `device:${this.deviceId}` || '') : '',
+                        password: teamBrokerEnabled ? (this.currentSettings?.mqttNodes?.password || settings.get('credentials')?.broker.password || '') : ''
+                    }
+                }
+
+                // @flowfuse/nr-tables-nodes
+                if (this.currentSettings.features?.tables) {
+                    settingsObject.tables = {
+                        featureEnabled: true,
+                        token: settings.get('credentials')?.token
+                    }
+                }
+
+                // @flowfuse/nr-assistant
+                const assistantEnabled = this.currentSettings.assistant?.enabled || false
+                settingsObject.assistant = {
+                    enabled: assistantEnabled,
+                    url: `${settingsObject.forgeURL}/api/v1/assistant/`, // URL for the assistant service
+                    token,
+                    requestTimeout: this.currentSettings?.assistant?.requestTimeout || 60000 // timeout for assistant requests
+                }
+                if (this.currentSettings?.assistant?.mcp && typeof this.currentSettings.assistant.mcp === 'object') {
+                    settingsObject.assistant.mcp = this.currentSettings.assistant.mcp
+                }
+                if (this.currentSettings?.assistant?.completions && typeof this.currentSettings.assistant.completions === 'object') {
+                    settingsObject.assistant.completions = this.currentSettings.assistant.completions
+                }
+            }
+            NR.runtime._.settings.flowforge = settingsObject
         }
     }
 
@@ -143,10 +212,17 @@ class Agent {
             const deviceSettings = await getDeviceSettings()
             await this.saveSettings(deviceSettings)
             await this.saveSnapshot(deviceSnapshot)
+
             const NR = this.loadNodeREDModule()
             if (NR) {
                 this.deployInProgress = true
-                this.debug('Reloading Node-RED flows')
+                this.log(`Applying snapshot "${deviceSnapshot.name}" (${deviceSnapshot.id})`)
+
+                const restartNeeded = await this.updateModules()
+
+                // Use internal API to stop flows. This API is not documented
+                // and will change in NR 6 - but for now, it's our best option.
+                await NR.runtime._.flows.stopFlows()
                 const flows = {
                     flows: deviceSnapshot.flows
                 }
@@ -159,11 +235,159 @@ class Agent {
                     }
                 }
                 await NR.runtime.flows.setFlows({ flows })
-                this.deployInProgress = false
+                if (restartNeeded) {
+                    this.log('Restarting Node-RED to apply module updates')
+                    // Modules were updated - trigger a restart of the process
+                    this.restartNodeRED()
+                } else {
+                    await NR.runtime._.flows.startFlows()
+                    this.deployInProgress = false
+                }
             } else {
                 this.error('Failed to load Node-RED module, unable to reload flows')
             }
         }
+    }
+
+    async updateModules () {
+        /*
+        * So then, we need to update the modules in the Node-RED environment.
+        * This is a bit tricky because we need to run `npm install` in the userDir, and we need to make sure that we don't break anything.
+        * We also need to make sure that we don't block the main thread for too long, so we'll spawn a child process to do the work.
+        * Requirements:
+        *  - identify what modules to install
+        *    - specified in the current snapshot - `settings.palette.modules`
+        *    - any FF specific things (just placeholder this bit for now)
+        *      - ff assistant
+        *      - ff nodes
+        *      - THIS PLUGIN
+        *  - Read the existing package.json file in the userDir, and merge the dependencies with the new ones
+        *      - we merge because we don't want to accidentally remove anything preinstalled (such as vendor specific modules)
+        *      - backup the package.json file before we modify it
+        *      - write the new package.json file with the merged dependencies
+        *  - Run npm install
+        *     - TODO: do we prep for the chaos of npm 12 and allow-scripts? Or just assume npm 11 for now?
+        *        - Version check. If npm 12 use the dangerously-allow-scripts (check spelling) option for now
+        *  - Flag we need to restart Node-RED.
+        */
+        const userDir = this.RED.settings.userDir
+        const packageFile = path.join(userDir, 'package.json')
+
+        // 1. Identify the modules to install
+        // Snapshot modules take precedence over the FlowFuse defaults
+        const requiredModules = {
+            ...this.getFlowFuseModules(),
+            ...this.currentSnapshot?.settings?.palette?.modules
+        }
+
+        // 2. Read the existing package.json and merge the dependencies
+        let packageJson
+        try {
+            packageJson = JSON.parse(await fs.readFile(packageFile, 'utf-8'))
+        } catch (err) {
+            if (err.code !== 'ENOENT') {
+                this.error(`Failed to read ${packageFile}: ${err.toString()}`)
+                return false
+            }
+            packageJson = {
+                name: 'node-red-project',
+                description: 'A Node-RED Project',
+                version: '0.0.1',
+                private: true
+            }
+        }
+        const existingDependencies = packageJson.dependencies || {}
+        const mergedDependencies = { ...existingDependencies, ...requiredModules }
+        const changed = Object.keys(mergedDependencies).some(name => existingDependencies[name] !== mergedDependencies[name])
+        if (!changed) {
+            this.debug('Node-RED modules are up to date')
+            return false
+        }
+        this.log('Installing Node-RED modules:')
+        for (const [name, version] of Object.entries(requiredModules)) {
+            if (existingDependencies[name] !== version) {
+                this.log(` - ${name}: ${existingDependencies[name] || '(new)'} -> ${version}`)
+            }
+        }
+
+        // Backup the existing package.json before modifying it
+        try {
+            await fs.copyFile(packageFile, `${packageFile}.bak`)
+        } catch (err) {
+            if (err.code !== 'ENOENT') {
+                this.error(`Failed to backup ${packageFile}: ${err.toString()}`)
+                return false
+            }
+        }
+        packageJson.dependencies = mergedDependencies
+        await fs.writeFile(packageFile, JSON.stringify(packageJson, null, 4), 'utf-8')
+
+        // 3. Run npm install
+        try {
+            await this.runNpmInstall(userDir)
+        } catch (err) {
+            this.error(`Failed to install Node-RED modules: ${err.toString()}`)
+            return false
+        }
+
+        // 4. Flag that Node-RED needs restarting to pick up the new modules
+        return true
+    }
+
+    /**
+     * Get the FlowFuse specific modules that should always be installed.
+     * @returns {Object} module name -> version
+     */
+    getFlowFuseModules () {
+        return {
+            '@flowfuse/nr-project-nodes': 'latest',
+            '@flowfuse/nr-assistant': 'latest',
+            '@flowfuse/nr-tables-nodes': 'latest',
+            '@flowfuse/nr-mqtt-nodes': 'latest',
+            '@flowfuse/nr-remote-agent': 'latest'
+        }
+    }
+
+    /**
+     * Run `npm install` in the given directory, in a child process.
+     * @param {string} cwd directory to run in
+     */
+    async runNpmInstall (cwd) {
+        const npmVersion = await this.runNpm(['--version'], cwd)
+        const npmMajor = parseInt(npmVersion.trim().split('.')[0], 10)
+        const args = ['install', '--no-audit', '--no-update-notifier', '--no-fund', '--omit=dev']
+        if (npmMajor >= 12) {
+            // npm 12 no longer runs install scripts by default
+            args.push('--dangerously-allow-all-scripts')
+        }
+        this.log(`Running npm install (npm v${npmVersion.trim()})`)
+        await this.runNpm(args, cwd)
+        this.log('npm install complete')
+    }
+
+    runNpm (args, cwd) {
+        return new Promise((resolve, reject) => {
+            const isWindows = process.platform === 'win32'
+            const child = childProcess.spawn(isWindows ? 'npm.cmd' : 'npm', args, {
+                cwd,
+                shell: isWindows,
+                windowsHide: true
+            })
+            let stdout = ''
+            let stderr = ''
+            child.stdout.on('data', data => { stdout += data })
+            child.stderr.on('data', data => { stderr += data })
+            child.on('error', reject)
+            child.on('close', code => {
+                if (code === 0) {
+                    resolve(stdout)
+                } else {
+                    this.debug(stdout)
+                    this.debug(stderr)
+                    reject(new Error(`npm ${args[0]} exited with code ${code}: ${stderr.trim()}`))
+                }
+            })
+        })
     }
 
     startLogStream () {
